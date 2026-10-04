@@ -1,70 +1,12 @@
 <?php
-/* =========================================================
-   EXIT_RFID.PHP  (MERGED FILE)
-   Replaces BOTH the old exit_rfid.php and the old exit_status.php
-
-   The esp32 at the exit gate now talks to ONLY this file.
-   It does 2 jobs, picked by one simple rule:
-
-   - NO rfid_id sent  -> JOB 1: STATUS POLL
-     (esp32 asks "is the exit gate turned off right now?")
-   - rfid_id sent     -> JOB 2: RFID SCAN
-     (student/faculty = time out, book = exit gate validation)
-
-   Beginner note: because of this rule, the esp32 scan code
-   needs no change. Only the status poll URL must be changed.
-========================================================= */
+// exit_rfid.php
+// One rfid reader at the exit gate scans either a person (student/faculty)
+// or a book. This script FIRST checks rfid_tbl to find out which kind of
+// tag it is, then runs ONLY the matching check, and sends back ONE
+// response with a "type" field so the esp32 knows how to read it.
 
 header('Content-Type: application/json');
-
-// Beginner note: the two old files used different paths here.
-//   old exit_rfid.php   used: 'dbconnection.php'
-//   old exit_status.php used: '../assets/module/dbconnection.php'
-// Keep the one that matches the folder where YOU save this file.
 include 'dbconnection.php';
-
-// THE ROUTER: did the esp32 send an rfid_id? (true = scan, false = poll)
-// GET is checked too so a browser test still gets the "Only post allowed." reply below.
-$Hasrfid = isset($_POST['rfid_id']) || isset($_GET['rfid_id']);
-
-
-/* =========================================================
-   JOB 1: STATUS POLL (the old exit_status.php)
-   Runs ONLY when no rfid_id was sent. It ends with exit, so
-   the scan code further down never runs for a poll.
-========================================================= */
-if (!$Hasrfid) {
-
-    // AUTO-REVERT: if the switch-back-on time already passed, clear it back
-    // to NULL so the gate resumes on its own without anyone touching settings.php
-    $Revertquery = "UPDATE system_tbl SET turn_off_exit = NULL WHERE turn_off_exit IS NOT NULL AND turn_off_exit <= NOW()";
-    $conn->query($Revertquery);
-
-    $Result = $conn->query("SELECT turn_off_exit FROM system_tbl LIMIT 1");
-    $Row = $Result ? $Result->fetch_assoc() : null;
-
-    // after the revert check above, a non-null value here means a still-future turn off time
-    $Restricted = ($Row && $Row['turn_off_exit'] !== null);
-
-    echo json_encode([
-        'restricted'    => $Restricted,
-        'turn_off_exit' => $Row ? $Row['turn_off_exit'] : null
-    ]);
-
-    $conn->close();
-    exit;
-}
-
-
-/* =========================================================
-   JOB 2: RFID SCAN (the old exit_rfid.php, logic unchanged)
-   Everything below only runs when an rfid_id was sent.
-
-   One rfid reader at the exit gate scans either a person (student/faculty)
-   or a book. This part FIRST checks rfid_tbl to find out which kind of
-   tag it is, then runs ONLY the matching check, and sends back ONE
-   response with a "type" field so the esp32 knows how to read it.
-========================================================= */
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     echo json_encode(['type' => 'unknown', 'result' => 'Failed', 'message' => 'Only post allowed.']);
@@ -110,8 +52,11 @@ $Tagtype = $Tagrow['tag_type'];
 
 // =====================================================================
 // STEP 2A: STUDENT OR FACULTY -> ATTENDANCE TIME OUT CHECK
-// looks for an open time_in (time_out still NULL) and updates ONLY
-// time_out. every other column in attendance_tbl is left untouched.
+// every exit scan overwrites time_out on that person's most recent
+// time_in FROM TODAY - it does not matter if time_out was already set
+// earlier today, scanning again just replaces it with the new time.
+// "Invalid Entry" only fires if there is no time_in at all for today.
+// every other column in attendance_tbl is left untouched.
 // =====================================================================
 if ($Tagtype === 'Student' || $Tagtype === 'Faculty') {
 
@@ -119,7 +64,7 @@ if ($Tagtype === 'Student' || $Tagtype === 'Faculty') {
         SELECT attendance_id
         FROM attendance_tbl
         WHERE rfid_id = ?
-          AND time_out IS NULL
+          AND DATE(time_in) = CURDATE()
         ORDER BY time_in DESC
         LIMIT 1
     ";
@@ -144,8 +89,8 @@ if ($Tagtype === 'Student' || $Tagtype === 'Faculty') {
         $Updatestmt->close();
 
     } else {
-        // no open time_in, this card never checked in
-        echo json_encode(['type' => 'attendance', 'result' => 'Invalid', 'message' => 'No time in record found. Invalid Entry.']);
+        // no time_in at all today for this card
+        echo json_encode(['type' => 'attendance', 'result' => 'Invalid', 'message' => 'No time in record found for today. Invalid Entry.']);
     }
 
     $Checkstmt->close();
