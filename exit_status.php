@@ -1,9 +1,6 @@
 <?php
-date_default_timezone_set('Asia/Manila');   
 header('Content-Type: application/json');
 require_once __DIR__ . '/assets/dbconnection.php';
-
-$conn->query("SET time_zone = '+08:00'");
 
 // Read the restriction and evaluate its expiry without writing to the database
 // on every status poll. An expired timestamp is returned as NULL to the reader.
