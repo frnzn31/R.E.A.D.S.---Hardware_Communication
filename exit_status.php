@@ -1,22 +1,35 @@
 <?php
-date_default_timezone_set('Asia/Manila'); 
+date_default_timezone_set('Asia/Manila');   
 header('Content-Type: application/json');
-require_once __DIR__ . '/dbconnection.php';
+require_once __DIR__ . '/assets/dbconnection.php';
 
-// pin this session's NOW() to the same offset PHP is using above,
-// so the revert comparison below isn't comparing two different clocks
 $conn->query("SET time_zone = '+08:00'");
 
-// Revert back the turn_off_exit to NULL when the time is done
-$Revertquery = "UPDATE system_tbl SET turn_off_exit = NULL WHERE turn_off_exit IS NOT NULL AND turn_off_exit <= NOW()";
-$conn->query($Revertquery);
-
-// Asks for sound_preference
-$Result = $conn->query("SELECT turn_off_exit, sound_preference FROM system_tbl LIMIT 1");
+// Read the restriction and evaluate its expiry without writing to the database
+// on every status poll. An expired timestamp is returned as NULL to the reader.
+$Result = $conn->query("
+    SELECT
+        turn_off_exit,
+        sound_preference,
+        (turn_off_exit IS NOT NULL AND turn_off_exit > NOW()) AS restricted
+    FROM system_tbl
+    LIMIT 1
+");
 $Row = $Result ? $Result->fetch_assoc() : null;
+if (!$Row) {
+    // A missing/unreadable system row cannot safely be interpreted as an open gate.
+    http_response_code(503);
+    echo json_encode([
+        'type' => 'communication',
+        'result' => 'Failed',
+        'message' => 'Exit status is unavailable.'
+    ]);
+    $conn->close();
+    exit;
+}
 
-// after the revert check above, a non-null value here means a still-future turn off time
-$Restricted = ($Row && $Row['turn_off_exit'] !== null);
+$Restricted = (int) ($Row['restricted'] ?? 0) === 1;
+$Turnoffexit = $Restricted ? $Row['turn_off_exit'] : null;
 
 // ---------------------------------------------------------------------
 // SOUND PREFERENCE (new)
@@ -28,6 +41,31 @@ $Restricted = ($Row && $Row['turn_off_exit'] !== null);
 // ---------------------------------------------------------------------
 $Exitsound = 1;   // default sound id for an Unauthorized Exit
 $Entrysound = 2;  // default sound id for an Invalid Entry
+
+// The ESP32 uses this as the delivery-fault recovery check. A server that
+// cannot reach the event ledger must not tell the reader to resume retries.
+$Eventdeliveryready = false;
+try {
+    $Enginecheck = $conn->query("
+        SELECT TABLE_NAME, ENGINE
+        FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME IN ('attendance_tbl', 'security_tbl', 'rfid_event_deduplication_tbl')
+    ");
+    if ($Enginecheck !== false) {
+        $Engines = [];
+        while ($Engine = $Enginecheck->fetch_assoc()) {
+            $Engines[$Engine['TABLE_NAME']] = strtoupper($Engine['ENGINE'] ?? '');
+        }
+        $Enginecheck->free();
+        $Eventdeliveryready = isset($Engines['attendance_tbl'], $Engines['security_tbl'], $Engines['rfid_event_deduplication_tbl']) &&
+            $Engines['attendance_tbl'] === 'INNODB' &&
+            $Engines['security_tbl'] === 'INNODB' &&
+            $Engines['rfid_event_deduplication_tbl'] === 'INNODB';
+    }
+} catch (Throwable $Exception) {
+    $Eventdeliveryready = false;
+}
 
 // if the column is empty or the text is broken, json_decode gives back null and the defaults stay
 $Soundsaved = json_decode($Row['sound_preference'] ?? '', true);
@@ -46,8 +84,9 @@ if (is_array($Soundsaved)) {
 }
 
 echo json_encode([
-    'restricted'       => $Restricted,
-    'turn_off_exit'    => $Row ? $Row['turn_off_exit'] : null,
+    'restricted'       => (bool) $Restricted,
+    'event_delivery_ready' => $Eventdeliveryready,
+    'turn_off_exit'    => $Turnoffexit,
     // sound id (1-3) to play for each alert type. kept as numbers, not text, so the esp32 can read them
     'sound_preference' => [
         'unauthorized_exit' => $Exitsound,
