@@ -6,7 +6,7 @@
 // response with a "type" field so the esp32 knows how to read it.
 
 header('Content-Type: application/json');
-include 'dbconnection.php';
+require_once __DIR__ . '/dbconnection.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     echo json_encode(['type' => 'unknown', 'result' => 'Failed', 'message' => 'Only post allowed.']);

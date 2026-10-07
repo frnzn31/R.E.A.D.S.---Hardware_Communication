@@ -1,20 +1,8 @@
 <?php
-// exit_status.php
-// tiny endpoint the esp32 polls every so often to find out if the exit
-// gate should be disabled right now. also does the auto-revert: if the
-// saved turn_off_exit time has already passed, it gets cleared here.
-//
-// NEW: the reply also carries "sound_preference" = the librarian's chosen
-// buzzer sound id (1-3) for an Unauthorized Exit and for an Invalid Entry,
-// so the esp32 knows which buzzer pattern to play for each alert type.
-// example reply:
-// {"restricted":false,"turn_off_exit":null,"sound_preference":{"unauthorized_exit":1,"invalid_entry":2}}
-
 header('Content-Type: application/json');
-include 'dbconnection.php';
+require_once __DIR__ . '/dbconnection.php';
 
-// AUTO-REVERT: if the switch-back-on time already passed, clear it back
-// to NULL so the gate resumes on its own without anyone touching settings.php
+// Revert back the turn_off_exit to NULL when the time is done
 $Revertquery = "UPDATE system_tbl SET turn_off_exit = NULL WHERE turn_off_exit IS NOT NULL AND turn_off_exit <= NOW()";
 $conn->query($Revertquery);
 
