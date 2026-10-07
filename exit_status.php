@@ -1,12 +1,17 @@
 <?php
+date_default_timezone_set('Asia/Manila'); 
 header('Content-Type: application/json');
 require_once __DIR__ . '/dbconnection.php';
+
+// pin this session's NOW() to the same offset PHP is using above,
+// so the revert comparison below isn't comparing two different clocks
+$conn->query("SET time_zone = '+08:00'");
 
 // Revert back the turn_off_exit to NULL when the time is done
 $Revertquery = "UPDATE system_tbl SET turn_off_exit = NULL WHERE turn_off_exit IS NOT NULL AND turn_off_exit <= NOW()";
 $conn->query($Revertquery);
 
-// NEW: also ask for sound_preference (the column added by settings_sound_preference.sql)
+// Asks for sound_preference
 $Result = $conn->query("SELECT turn_off_exit, sound_preference FROM system_tbl LIMIT 1");
 $Row = $Result ? $Result->fetch_assoc() : null;
 
