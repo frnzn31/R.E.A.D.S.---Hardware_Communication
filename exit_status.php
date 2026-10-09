@@ -1,5 +1,26 @@
 <?php
+// Allow the library settings page to read this status from its own browser origin.
+// Keep this list restricted to the site's known HTTPS origins.
+$Allowedorigins = [
+    'https://cvsugeneraltriaslibrary.com',
+    'https://www.cvsugeneraltriaslibrary.com'
+];
+$Requestorigin = $_SERVER['HTTP_ORIGIN'] ?? '';
+if (in_array($Requestorigin, $Allowedorigins, true)) {
+    header('Access-Control-Allow-Origin: ' . $Requestorigin);
+    header('Vary: Origin');
+}
+header('Access-Control-Allow-Methods: GET, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type');
+header('Access-Control-Max-Age: 600');
 header('Content-Type: application/json');
+
+// Finish browser preflight requests before opening a database connection.
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
 require_once __DIR__ . '/assets/dbconnection.php';
 
 // Read the restriction and evaluate its expiry without writing to the database
