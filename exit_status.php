@@ -28,16 +28,18 @@ if (!$Row) {
 $Restricted = (int) ($Row['restricted'] ?? 0) === 1;
 $Turnoffexit = $Restricted ? $Row['turn_off_exit'] : null;
 
-// ---------------------------------------------------------------------
-// SOUND PREFERENCE (new)
-// system_tbl.sound_preference is json text saved by settings_update_sound.php:
-//   {"unauthorized_exit":1,"invalid_entry":2}
-// STEP 1: start with the default sounds
-// STEP 2: swap in the saved sounds, but ONLY if the saved text is good
-// STEP 3: send both ids to the esp32 as plain numbers
-// ---------------------------------------------------------------------
-$Exitsound = 1;   // default sound id for an Unauthorized Exit
-$Entrysound = 2;  // default sound id for an Invalid Entry
+if (!$Restricted && $Row['turn_off_exit'] !== null) {
+    $conn->query("
+        UPDATE system_tbl
+        SET turn_off_exit = NULL
+        WHERE turn_off_exit IS NOT NULL
+          AND turn_off_exit <= NOW()
+    ");
+    $Turnoffexit = null;
+}
+
+$Exitsound = 1;   
+$Entrysound = 2;  
 
 // The ESP32 uses this as the delivery-fault recovery check. A server that
 // cannot reach the event ledger must not tell the reader to resume retries.
