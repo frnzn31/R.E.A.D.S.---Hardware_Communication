@@ -91,11 +91,11 @@ if (is_array($Soundsaved)) {
     $Gotexit = (int) ($Soundsaved['unauthorized_exit'] ?? 0);
     $Gotentry = (int) ($Soundsaved['invalid_entry'] ?? 0);
 
-    // basic security: the esp32 only knows sounds 1 to 3, so never send anything else
-    if ($Gotexit >= 1 && $Gotexit <= 3) {
+    // basic security: the esp32 supports sound IDs 1 to 6, so never send anything else
+    if ($Gotexit >= 1 && $Gotexit <= 6) {
         $Exitsound = $Gotexit;
     }
-    if ($Gotentry >= 1 && $Gotentry <= 3) {
+    if ($Gotentry >= 1 && $Gotentry <= 6) {
         $Entrysound = $Gotentry;
     }
 }
