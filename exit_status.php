@@ -1,6 +1,5 @@
 <?php
 // Allow the library settings page to read this status from its own browser origin.
-// Keep this list restricted to the site's known HTTPS origins.
 $Allowedorigins = [
     'https://cvsugeneraltriaslibrary.com',
     'https://www.cvsugeneraltriaslibrary.com'
@@ -24,7 +23,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
 require_once __DIR__ . '/assets/dbconnection.php';
 
 // Read the restriction and evaluate its expiry without writing to the database
-// on every status poll. An expired timestamp is returned as NULL to the reader.
 $Result = $conn->query("
     SELECT
         turn_off_exit,
@@ -63,7 +61,6 @@ $Exitsound = 1;
 $Entrysound = 2;  
 
 // The ESP32 uses this as the delivery-fault recovery check. A server that
-// cannot reach the event ledger must not tell the reader to resume retries.
 $Eventdeliveryready = false;
 try {
     $Enginecheck = $conn->query("
@@ -107,7 +104,6 @@ echo json_encode([
     'restricted'       => (bool) $Restricted,
     'event_delivery_ready' => $Eventdeliveryready,
     'turn_off_exit'    => $Turnoffexit,
-    // sound id (1-3) to play for each alert type. kept as numbers, not text, so the esp32 can read them
     'sound_preference' => [
         'unauthorized_exit' => $Exitsound,
         'invalid_entry'     => $Entrysound
