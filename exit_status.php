@@ -1,5 +1,4 @@
 <?php
-// Allow the library settings page to read this status from its own browser origin.
 $Allowedorigins = [
     'https://cvsugeneraltriaslibrary.com',
     'https://www.cvsugeneraltriaslibrary.com'
@@ -22,6 +21,26 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
 
 require_once __DIR__ . '/assets/dbconnection.php';
 
+// Record hardware heartbeats before any other status query so this timestamp
+// reflects the request reaching the API, not the time spent reading status.
+$Hardwareheartbeatrequested = ($_SERVER['HTTP_X_HARDWARE_HEARTBEAT'] ?? '') === 'R200';
+if ($Hardwareheartbeatrequested) {
+    try {
+        if (!$conn->query("UPDATE system_tbl SET exit_last_request = NOW()")) {
+            throw new RuntimeException('Could not save the hardware heartbeat.');
+        }
+    } catch (Throwable $Exception) {
+        http_response_code(503);
+        echo json_encode([
+            'type' => 'communication',
+            'result' => 'Failed',
+            'message' => 'Exit status heartbeat could not be saved.'
+        ]);
+        $conn->close();
+        exit;
+    }
+}
+
 // Read the restriction and evaluate its expiry without writing to the database
 $Result = $conn->query("
     SELECT
@@ -33,7 +52,6 @@ $Result = $conn->query("
 ");
 $Row = $Result ? $Result->fetch_assoc() : null;
 if (!$Row) {
-    // A missing/unreadable system row cannot safely be interpreted as an open gate.
     http_response_code(503);
     echo json_encode([
         'type' => 'communication',
@@ -60,7 +78,6 @@ if (!$Restricted && $Row['turn_off_exit'] !== null) {
 $Exitsound = 1;   
 $Entrysound = 2;  
 
-// The ESP32 uses this as the delivery-fault recovery check. A server that
 $Eventdeliveryready = false;
 try {
     $Enginecheck = $conn->query("

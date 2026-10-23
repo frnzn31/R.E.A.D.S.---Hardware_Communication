@@ -1,6 +1,6 @@
 <?php
 // exit_rfid.php
-// One rfid reader at the exit gate scans either a person (student/faculty)
+// One rfid reader at the exit gate scans either a person (student/employee)
 // or a book. This script FIRST checks rfid_tbl to find out which kind of
 // tag it is, then runs ONLY the matching check, and sends back ONE
 // response with a "type" field so the esp32 knows how to read it.
@@ -9,7 +9,10 @@ header('Content-Type: application/json');
 $ProcessingstartNs = function_exists('hrtime') ? hrtime(true) : null;
 $EventId = null;
 $EventTransactionActive = false;
-const SECURITY_TAG_COOLDOWN_MS = 180000;
+$Rfidid = '';
+$ScanTickMs = null;
+const SECURITY_TAG_COOLDOWN_MS = 20000;
+const OFFENDER_WINDOW_HALF_MS = 1500;
 require_once __DIR__ . '/assets/dbconnection.php';
 
 // Keep database exceptions fail-closed and return a transport-style response
@@ -17,6 +20,14 @@ require_once __DIR__ . '/assets/dbconnection.php';
 set_exception_handler(function (Throwable $Exception): void {
     global $EventId;
     Rollbackeventtransaction();
+    error_log(sprintf(
+        '[exit_rfid.php] event=%s %s: %s at %s:%d',
+        $EventId ?? 'unassigned',
+        get_class($Exception),
+        $Exception->getMessage(),
+        basename($Exception->getFile()),
+        $Exception->getLine()
+    ));
     http_response_code(503);
     $Payload = [
         'type' => 'communication',
@@ -79,7 +90,7 @@ function Findsecurityalertcooldownremaining(mysqli $conn, string $Rfidid): int {
         FROM rfid_event_deduplication_tbl
         WHERE rfid_id = ?
           AND completed_at IS NOT NULL
-          AND completed_at >= NOW() - INTERVAL 3 MINUTE
+          AND completed_at >= NOW() - INTERVAL 20 SECOND
           AND completed_at <= NOW()
           AND LOCATE('\"security_alert_stored\":true', response_json) > 0
         ORDER BY completed_at DESC
@@ -99,7 +110,7 @@ function Sendsecuritycooldownresponse(string $Type, int $CooldownRemainingMs): v
     Sendresponse([
         'type' => $Type,
         'result' => 'Cooldown',
-        'message' => 'A security alert for this RFID was already stored within the 3-minute cooldown.',
+        'message' => 'A security alert for this RFID was already stored within the 20-second cooldown.',
         'security_alert_stored' => false,
         'cooldown_remaining_ms' => max(0, min(SECURITY_TAG_COOLDOWN_MS, $CooldownRemainingMs))
     ]);
@@ -159,6 +170,288 @@ function Sendcommunicationfailure(string $Message, int $StatusCode = 503): void 
     echo json_encode($Payload);
 }
 
+function Formatpersonname(array $Person, string $Prefix = ''): ?string {
+    $Parts = [];
+    foreach (['first_name', 'middle_initial', 'last_name', 'suffix'] as $Field) {
+        $Value = trim((string)($Person[$Prefix . $Field] ?? ''));
+        if ($Value !== '' && strcasecmp($Value, 'N/A') !== 0) {
+            $Parts[] = $Value;
+        }
+    }
+    $Name = trim(implode(' ', $Parts));
+    return $Name !== '' ? $Name : null;
+}
+
+function Normalizetagtype(string $Tagtype): string {
+    switch (strtolower(trim($Tagtype))) {
+        case 'student':
+            return 'Student';
+        case 'employee':
+            return 'Employee';
+        case 'book':
+            return 'Book';
+        default:
+            return trim($Tagtype);
+    }
+}
+
+function GetpersonnameByRfid(mysqli $conn, string $Rfidid): ?string {
+    $Query = "
+        SELECT Rfid.tag_type,
+               Student.first_name AS student_first_name,
+               Student.middle_initial AS student_middle_initial,
+               Student.last_name AS student_last_name,
+               Student.suffix AS student_suffix,
+               Employee.first_name AS employee_first_name,
+               Employee.middle_initial AS employee_middle_initial,
+               Employee.last_name AS employee_last_name,
+               Employee.suffix AS employee_suffix
+        FROM rfid_tbl AS Rfid
+        LEFT JOIN student_tbl AS Student
+          ON Rfid.tag_type = 'Student' AND Student.rfid_id = Rfid.rfid_id
+         AND Student.status = 'Registered'
+        LEFT JOIN employee_tbl AS Employee
+          ON Rfid.tag_type = 'Employee' AND Employee.rfid_id = Rfid.rfid_id
+         AND Employee.status = 'Registered'
+        WHERE Rfid.rfid_id = ? AND Rfid.status = 'Active'
+          AND Rfid.tag_type IN ('Student', 'Employee')
+        LIMIT 1
+    ";
+    $Stmt = $conn->prepare($Query);
+    $Stmt->bind_param('s', $Rfidid);
+    $Stmt->execute();
+    $Person = $Stmt->get_result()->fetch_assoc();
+    $Stmt->close();
+    if (!$Person) return null;
+
+    return $Person['tag_type'] === 'Student'
+        ? Formatpersonname($Person, 'student_')
+        : Formatpersonname($Person, 'employee_');
+}
+
+function GetpossibleoffenderByActivityreference(mysqli $conn, ?string $Activityreference): ?string {
+    if ($Activityreference === null ||
+        !preg_match('/\\A(outside|circulation|manual):([0-9]+)\\z/', $Activityreference, $Matches)) {
+        return null;
+    }
+
+    $Source = $Matches[1];
+    $Transactionid = (int)$Matches[2];
+    if ($Source === 'outside') {
+        $Query = "
+            SELECT OutsidePerson.name
+            FROM outside_transaction_tbl AS Loan
+            LEFT JOIN outside_tbl AS OutsidePerson
+              ON OutsidePerson.outside_num = Loan.outside_num
+            WHERE Loan.transaction_num = ? AND Loan.status = 'Borrowed'
+              AND Loan.date_returned IS NULL
+            LIMIT 1
+        ";
+        $Stmt = $conn->prepare($Query);
+        $Stmt->bind_param('i', $Transactionid);
+        $Stmt->execute();
+        $Row = $Stmt->get_result()->fetch_assoc();
+        $Stmt->close();
+        $Name = trim((string)($Row['name'] ?? ''));
+        return $Name !== '' ? $Name : null;
+    }
+
+    if ($Source === 'circulation') {
+        $Query = "
+            SELECT Rfid.tag_type,
+                   Student.first_name AS student_first_name,
+                   Student.middle_initial AS student_middle_initial,
+                   Student.last_name AS student_last_name,
+                   Student.suffix AS student_suffix,
+                   Employee.first_name AS employee_first_name,
+                   Employee.middle_initial AS employee_middle_initial,
+                   Employee.last_name AS employee_last_name,
+                   Employee.suffix AS employee_suffix
+            FROM circulation_tbl AS Loan
+            JOIN rfid_tbl AS Rfid ON Rfid.rfid_id = Loan.borrower_rfid
+            LEFT JOIN student_tbl AS Student
+              ON Rfid.tag_type = 'Student' AND Student.rfid_id = Rfid.rfid_id
+            LEFT JOIN employee_tbl AS Employee
+              ON Rfid.tag_type = 'Employee' AND Employee.rfid_id = Rfid.rfid_id
+            WHERE Loan.transaction_id = ? AND Loan.status IN ('Borrowed', 'Overdue')
+              AND Loan.date_returned IS NULL
+            LIMIT 1
+        ";
+    } else {
+        $Query = "
+            SELECT Loan.user_type AS tag_type,
+                   Student.first_name AS student_first_name,
+                   Student.middle_initial AS student_middle_initial,
+                   Student.last_name AS student_last_name,
+                   Student.suffix AS student_suffix,
+                   Employee.first_name AS employee_first_name,
+                   Employee.middle_initial AS employee_middle_initial,
+                   Employee.last_name AS employee_last_name,
+                   Employee.suffix AS employee_suffix
+            FROM manual_transaction_tbl AS Loan
+            LEFT JOIN student_tbl AS Student
+              ON Loan.user_type = 'Student'
+             AND Student.student_num = Loan.student_or_employee_num
+            LEFT JOIN employee_tbl AS Employee
+              ON Loan.user_type = 'Employee'
+             AND Employee.employee_id = Loan.student_or_employee_num
+            WHERE Loan.transaction_id = ? AND Loan.status IN ('Borrowed', 'Overdue')
+              AND Loan.date_returned IS NULL
+            LIMIT 1
+        ";
+    }
+
+    $Stmt = $conn->prepare($Query);
+    $Stmt->bind_param('i', $Transactionid);
+    $Stmt->execute();
+    $Person = $Stmt->get_result()->fetch_assoc();
+    $Stmt->close();
+    if (!$Person) return null;
+
+    return $Person['tag_type'] === 'Student'
+        ? Formatpersonname($Person, 'student_')
+        : ($Person['tag_type'] === 'Employee' ? Formatpersonname($Person, 'employee_') : null);
+}
+
+function Buildscantickrange(string $Column, int $Center): string {
+    // Column is selected only by this endpoint; values are clamped to uint32
+    // before being inserted into the range expression.
+    if (!preg_match('/\\A[A-Za-z0-9_.]+\\z/', $Column)) {
+        throw new InvalidArgumentException('Invalid scan tick column.');
+    }
+    $Center = max(0, min(4294967295, $Center));
+    $Lower = $Center - OFFENDER_WINDOW_HALF_MS;
+    $Upper = $Center + OFFENDER_WINDOW_HALF_MS;
+    if ($Lower < 0) {
+        return "($Column <= $Upper OR $Column >= " . (4294967296 + $Lower) . ')';
+    }
+    if ($Upper > 4294967295) {
+        return "($Column >= $Lower OR $Column <= " . ($Upper - 4294967296) . ')';
+    }
+    return "($Column BETWEEN $Lower AND $Upper)";
+}
+
+function Scantickdistance(int $CandidateTick, int $BookTick): int {
+    $Delta = ($CandidateTick - $BookTick) % 4294967296;
+    if ($Delta < 0) $Delta += 4294967296;
+    if ($Delta >= 2147483648) $Delta -= 4294967296;
+    return abs((int)$Delta);
+}
+
+function Getnearestpersonoffenders(mysqli $conn, string $BookEventId, string $BookRfid, int $BookTick): array {
+    $Sessionpattern = substr($BookEventId, 0, 32) . '-%';
+    $Tickrange = Buildscantickrange('Candidate.scan_tick_ms', $BookTick);
+    $Query = "
+        SELECT Candidate.rfid_id, Candidate.scan_tick_ms, Rfid.tag_type,
+               Student.first_name AS student_first_name,
+               Student.middle_initial AS student_middle_initial,
+               Student.last_name AS student_last_name,
+               Student.suffix AS student_suffix,
+               Employee.first_name AS employee_first_name,
+               Employee.middle_initial AS employee_middle_initial,
+               Employee.last_name AS employee_last_name,
+               Employee.suffix AS employee_suffix
+        FROM rfid_event_deduplication_tbl AS Candidate
+        JOIN rfid_tbl AS Rfid ON Rfid.rfid_id = Candidate.rfid_id
+        LEFT JOIN student_tbl AS Student
+          ON Rfid.tag_type = 'Student' AND Student.rfid_id = Rfid.rfid_id
+         AND Student.status = 'Registered'
+        LEFT JOIN employee_tbl AS Employee
+          ON Rfid.tag_type = 'Employee' AND Employee.rfid_id = Rfid.rfid_id
+         AND Employee.status = 'Registered'
+        WHERE Candidate.event_id LIKE ? AND Candidate.event_id <> ?
+          AND Candidate.rfid_id <> ? AND Candidate.scan_tick_ms IS NOT NULL
+          AND $Tickrange AND Rfid.status = 'Active'
+          AND ((Rfid.tag_type = 'Student' AND Student.student_num IS NOT NULL)
+            OR (Rfid.tag_type = 'Employee' AND Employee.employee_id IS NOT NULL))
+    ";
+    $Stmt = $conn->prepare($Query);
+    $Stmt->bind_param('sss', $Sessionpattern, $BookEventId, $BookRfid);
+    $Stmt->execute();
+    $Result = $Stmt->get_result();
+    $ClosestByRfid = [];
+    while ($Candidate = $Result->fetch_assoc()) {
+        $Name = $Candidate['tag_type'] === 'Student'
+            ? Formatpersonname($Candidate, 'student_')
+            : Formatpersonname($Candidate, 'employee_');
+        if ($Name === null) continue;
+
+        $CandidateRfid = (string)$Candidate['rfid_id'];
+        $Distance = Scantickdistance((int)$Candidate['scan_tick_ms'], $BookTick);
+        if (!isset($ClosestByRfid[$CandidateRfid]) || $Distance < $ClosestByRfid[$CandidateRfid]['distance']) {
+            $ClosestByRfid[$CandidateRfid] = ['distance' => $Distance, 'name' => $Name];
+        }
+    }
+    $Stmt->close();
+
+    uasort($ClosestByRfid, static function (array $Left, array $Right): int {
+        return $Left['distance'] <=> $Right['distance'];
+    });
+    return array_slice(array_column(array_values($ClosestByRfid), 'name'), 0, 3);
+}
+
+function Updatenearbyunborrowedoffenders(mysqli $conn, string $EventId, int $ScanTick): void {
+    $Sessionpattern = substr($EventId, 0, 32) . '-%';
+    $Tickrange = Buildscantickrange('BookEvent.scan_tick_ms', $ScanTick);
+    $Query = "
+        SELECT BookEvent.event_id, BookEvent.rfid_id, BookEvent.scan_tick_ms, BookEvent.response_json
+        FROM rfid_event_deduplication_tbl AS BookEvent
+        WHERE BookEvent.event_id LIKE ? AND BookEvent.scan_tick_ms IS NOT NULL
+          AND BookEvent.response_json IS NOT NULL AND $Tickrange
+    ";
+    $Stmt = $conn->prepare($Query);
+    $Stmt->bind_param('s', $Sessionpattern);
+    $Stmt->execute();
+    $Result = $Stmt->get_result();
+    $NearbyBooks = [];
+    while ($Row = $Result->fetch_assoc()) {
+        $Payload = json_decode((string)$Row['response_json'], true);
+        if (!is_array($Payload) || ($Payload['type'] ?? '') !== 'book' ||
+            ($Payload['result'] ?? '') !== 'Unauthorized' ||
+            ($Payload['security_alert_stored'] ?? false) !== true ||
+            !preg_match('/\\Aunborrowed:([0-9]+)\\z/', (string)($Payload['activity_reference'] ?? ''), $Matches)) {
+            continue;
+        }
+        $NearbyBooks[] = [
+            'event_id' => (string)$Row['event_id'],
+            'rfid_id' => (string)$Row['rfid_id'],
+            'scan_tick_ms' => (int)$Row['scan_tick_ms'],
+            'security_num' => (int)$Matches[1],
+            'activity_reference' => (string)$Payload['activity_reference']
+        ];
+    }
+    $Stmt->close();
+
+    foreach ($NearbyBooks as $Book) {
+        $Names = Getnearestpersonoffenders(
+            $conn,
+            $Book['event_id'],
+            $Book['rfid_id'],
+            $Book['scan_tick_ms']
+        );
+        if (!$Names) continue;
+
+        $Possibleoffender = implode(', ', $Names);
+        $Update = $conn->prepare("UPDATE security_tbl
+            SET possible_offender = ?
+            WHERE security_num = ? AND rfid_id = ? AND activity_reference = ?
+              AND description = 'Unauthorized Exit'");
+        $Update->bind_param('siss', $Possibleoffender, $Book['security_num'], $Book['rfid_id'], $Book['activity_reference']);
+        $Update->execute();
+        $Update->close();
+    }
+}
+
+function Isinvalidentryenabled(mysqli $conn): bool {
+    $Result = $conn->query("SELECT (turn_off_exit IS NULL OR turn_off_exit <= NOW()) AS enabled
+        FROM system_tbl LIMIT 1 FOR UPDATE");
+    $Row = $Result ? $Result->fetch_assoc() : null;
+    if (!$Row) {
+        throw new RuntimeException('Could not read the Invalid Entry setting.');
+    }
+    return (int)$Row['enabled'] === 1;
+}
+
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     Sendcommunicationfailure('Only POST is allowed.', 405);
     exit;
@@ -166,6 +459,7 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 
 $Rfidid = trim($_POST['rfid_id'] ?? '');
 $SubmittedEventId = strtolower(trim($_POST['event_id'] ?? ''));
+$Rawscantick = $_POST['scan_tick_ms'] ?? null;
 
 if ($Rfidid === '') {
     Sendcommunicationfailure('No rfid_id was sent.', 400);
@@ -181,6 +475,15 @@ if (!preg_match('/\A[a-f0-9]{32}-[a-f0-9]{8}\z/', $SubmittedEventId)) {
 }
 $EventId = $SubmittedEventId;
 
+if ($Rawscantick !== null && $Rawscantick !== '') {
+    $Scanticktext = trim((string)$Rawscantick);
+    if (!ctype_digit($Scanticktext) || (float)$Scanticktext > 4294967295) {
+        Sendcommunicationfailure('A valid scan_tick_ms value is required.', 400);
+        exit;
+    }
+    $ScanTickMs = (int)$Scanticktext;
+}
+
 // Claim the event before any business query or side effect. A duplicate
 // blocks on the unique key until the first request commits or rolls back.
 try {
@@ -189,20 +492,23 @@ try {
     }
     $EventTransactionActive = true;
 
-    $Claimstmt = $conn->prepare("INSERT IGNORE INTO rfid_event_deduplication_tbl (event_id, rfid_id) VALUES (?, ?)");
-    $Claimstmt->bind_param('ss', $EventId, $Rfidid);
+    $ScanTickForBind = $ScanTickMs === null ? null : (string)$ScanTickMs;
+    $Claimstmt = $conn->prepare("INSERT IGNORE INTO rfid_event_deduplication_tbl (event_id, rfid_id, scan_tick_ms) VALUES (?, ?, ?)");
+    $Claimstmt->bind_param('sss', $EventId, $Rfidid, $ScanTickForBind);
     $Claimstmt->execute();
     $IsNewEvent = $conn->affected_rows === 1;
     $Claimstmt->close();
 
     if (!$IsNewEvent) {
-        $Existingstmt = $conn->prepare("SELECT rfid_id, response_json FROM rfid_event_deduplication_tbl WHERE event_id = ? FOR UPDATE");
+        $Existingstmt = $conn->prepare("SELECT rfid_id, scan_tick_ms, response_json FROM rfid_event_deduplication_tbl WHERE event_id = ? FOR UPDATE");
         $Existingstmt->bind_param('s', $EventId);
         $Existingstmt->execute();
         $Existingrow = $Existingstmt->get_result()->fetch_assoc();
         $Existingstmt->close();
 
-        if (!$Existingrow || $Existingrow['rfid_id'] !== $Rfidid || $Existingrow['response_json'] === null) {
+        if (!$Existingrow || $Existingrow['rfid_id'] !== $Rfidid || $Existingrow['response_json'] === null ||
+            ($ScanTickMs !== null && $Existingrow['scan_tick_ms'] !== null &&
+             (int)$Existingrow['scan_tick_ms'] !== $ScanTickMs)) {
             Sendcommunicationfailure('Event deduplication state is unavailable; event was not reprocessed.');
             exit;
         }
@@ -238,7 +544,7 @@ try {
 
 // =====================================================================
 // STEP 1: FIND OUT WHAT KIND OF TAG THIS IS
-// rfid_tbl tells us if the scanned tag belongs to a Student, Faculty, or
+// rfid_tbl tells us if the scanned tag belongs to a Student, Employee, or
 // a Book, plus whether its Active. This is what decides which check
 // below actually runs.
 // =====================================================================
@@ -270,12 +576,12 @@ if (strtolower($Tagrow['status']) !== 'active') {
     exit;
 }
 
-$Tagtype = $Tagrow['tag_type'];
+$Tagtype = Normalizetagtype((string)$Tagrow['tag_type']);
 
 // Inserts an alert and then fills in the security-number fallback when no
 // matching active loan transaction exists. The second update is needed
 // because security_num is generated by the insert itself.
-function Logsecurityalert(mysqli $conn, string $Rfidid, string $Description, ?string $Activityreference, string $Fallbacksource, int &$CooldownRemainingMs): bool {
+function Logsecurityalert(mysqli $conn, string $Rfidid, string $Description, ?string &$Activityreference, string $Fallbacksource, ?string $Possibleoffender, int &$CooldownRemainingMs, int &$Securitynum): bool {
     // This function uses the event transaction opened above. Keeping the
     // alert and deduplication result in one transaction prevents replayed
     // requests from creating duplicate security records.
@@ -284,14 +590,14 @@ function Logsecurityalert(mysqli $conn, string $Rfidid, string $Description, ?st
         return false;
     }
 
-    $Logquery = "INSERT INTO security_tbl (rfid_id, activity_reference, description) VALUES (?, 'pending', ?)";
+    $Logquery = "INSERT INTO security_tbl (rfid_id, activity_reference, description, possible_offender) VALUES (?, 'pending', ?, ?)";
     $Logstmt = $conn->prepare($Logquery);
-    $Logstmt->bind_param("ss", $Rfidid, $Description);
+    $Logstmt->bind_param("sss", $Rfidid, $Description, $Possibleoffender);
     if (!$Logstmt->execute()) {
         $Logstmt->close();
         return false;
     }
-    $Securitynum = $conn->insert_id;
+    $Securitynum = (int)$conn->insert_id;
     $Logstmt->close();
 
     if ($Activityreference === null) {
@@ -341,13 +647,19 @@ function Findactiveactivityreference(mysqli $conn, string $Bookid): ?string {
 }
 
 // =====================================================================
-// STEP 2A: STUDENT OR FACULTY -> ATTENDANCE TIME OUT CHECK
+// STEP 2A: STUDENT OR EMPLOYEE -> ATTENDANCE TIME OUT CHECK
 // every exit scan overwrites time_out on that person's most recent
 // time_in FROM TODAY, even if time_out was already set earlier today.
 // "Invalid Entry" fires only when there is no time_in for today.
 // every other column in attendance_tbl is left untouched.
 // =====================================================================
-if ($Tagtype === 'Student' || $Tagtype === 'Faculty') {
+if ($Tagtype === 'Student' || $Tagtype === 'Employee') {
+
+    // Match this person scan to nearby unborrowed-book alerts using the
+    // ESP32 scan tick, not security_tbl.time (which may repeat within a day).
+    if ($ScanTickMs !== null) {
+        Updatenearbyunborrowedoffenders($conn, $EventId, $ScanTickMs);
+    }
 
     $Checkquery = "
         SELECT attendance_id
@@ -380,8 +692,22 @@ if ($Tagtype === 'Student' || $Tagtype === 'Faculty') {
 
     } else {
         // no time_in at all today for this card
+        if (!Isinvalidentryenabled($conn)) {
+            Sendresponse([
+                'type' => 'attendance',
+                'result' => 'Suppressed',
+                'message' => 'Invalid Entry monitoring is turned off.'
+            ]);
+            $Checkstmt->close();
+            $conn->close();
+            exit;
+        }
+
         $CooldownRemainingMs = 0;
-        if (!Logsecurityalert($conn, $Rfidid, 'Invalid Entry', null, 'attendance', $CooldownRemainingMs)) {
+        $Activityreference = null;
+        $Securitynum = 0;
+        $Possibleoffender = GetpersonnameByRfid($conn, $Rfidid);
+        if (!Logsecurityalert($conn, $Rfidid, 'Invalid Entry', $Activityreference, 'attendance', $Possibleoffender, $CooldownRemainingMs, $Securitynum)) {
             if ($CooldownRemainingMs > 0) {
                 Sendsecuritycooldownresponse('attendance', $CooldownRemainingMs);
                 $Checkstmt->close();
@@ -398,6 +724,8 @@ if ($Tagtype === 'Student' || $Tagtype === 'Faculty') {
             'result' => 'Invalid',
             'message' => 'No time in record found for today. Invalid Entry.',
             'security_alert_stored' => true,
+            'security_num' => $Securitynum,
+            'activity_reference' => $Activityreference,
             'cooldown_remaining_ms' => SECURITY_TAG_COOLDOWN_MS
         ]);
     }
@@ -415,8 +743,16 @@ if ($Tagtype === 'Student' || $Tagtype === 'Faculty') {
 // once here so none of the checks below have to repeat this.
 // =====================================================================
 function Denybook(mysqli $conn, string $Rfidid, string $Reason, ?string $Activityreference = null): void {
+    global $EventId, $ScanTickMs;
+
     $CooldownRemainingMs = 0;
-    if (!Logsecurityalert($conn, $Rfidid, 'Unauthorized Exit', $Activityreference, 'unborrowed', $CooldownRemainingMs)) {
+    $Securitynum = 0;
+    $Possibleoffender = GetpossibleoffenderByActivityreference($conn, $Activityreference);
+    if ($Activityreference === null && $ScanTickMs !== null) {
+        $Nearbyoffenders = Getnearestpersonoffenders($conn, $EventId, $Rfidid, $ScanTickMs);
+        $Possibleoffender = $Nearbyoffenders ? implode(', ', $Nearbyoffenders) : null;
+    }
+    if (!Logsecurityalert($conn, $Rfidid, 'Unauthorized Exit', $Activityreference, 'unborrowed', $Possibleoffender, $CooldownRemainingMs, $Securitynum)) {
         if ($CooldownRemainingMs > 0) {
             Sendsecuritycooldownresponse('book', $CooldownRemainingMs);
             $conn->close();
@@ -432,6 +768,8 @@ function Denybook(mysqli $conn, string $Rfidid, string $Reason, ?string $Activit
         'result' => 'Unauthorized',
         'message' => $Reason,
         'security_alert_stored' => true,
+        'security_num' => $Securitynum,
+        'activity_reference' => $Activityreference,
         'cooldown_remaining_ms' => SECURITY_TAG_COOLDOWN_MS
     ]);
     $conn->close();
@@ -445,8 +783,20 @@ if ($Tagtype === 'Book') {
 
     // The initial RFID lookup already joined the book row.
     if ($Tagrow['book_id'] === null) {
+        if (!Isinvalidentryenabled($conn)) {
+            Sendresponse([
+                'type' => 'attendance',
+                'result' => 'Suppressed',
+                'message' => 'Invalid Entry monitoring is turned off.'
+            ]);
+            $conn->close();
+            exit;
+        }
+
         $CooldownRemainingMs = 0;
-        if (!Logsecurityalert($conn, $Rfidid, 'Invalid Entry', null, 'attendance', $CooldownRemainingMs)) {
+        $Activityreference = null;
+        $Securitynum = 0;
+        if (!Logsecurityalert($conn, $Rfidid, 'Invalid Entry', $Activityreference, 'attendance', null, $CooldownRemainingMs, $Securitynum)) {
             if ($CooldownRemainingMs > 0) {
                 Sendsecuritycooldownresponse('attendance', $CooldownRemainingMs);
                 $conn->close();
@@ -461,6 +811,8 @@ if ($Tagtype === 'Book') {
             'result' => 'Invalid',
             'message' => 'Book record not found. Invalid Entry.',
             'security_alert_stored' => true,
+            'security_num' => $Securitynum,
+            'activity_reference' => $Activityreference,
             'cooldown_remaining_ms' => SECURITY_TAG_COOLDOWN_MS
         ]);
         $conn->close();
@@ -479,25 +831,25 @@ if ($Tagtype === 'Book') {
     $Transactionquery = "
         SELECT ActiveLoans.loan_source, ActiveLoans.transaction_id,
                ActiveLoans.borrower_rfid, ActiveLoans.user_type,
-               ActiveLoans.student_or_faculty_num, ActiveLoans.loan_status,
+               ActiveLoans.student_or_employee_num, ActiveLoans.loan_status,
                ActiveLoans.date_borrowed
         FROM (
             SELECT 'outside' AS loan_source, transaction_num AS transaction_id,
                    NULL AS borrower_rfid, NULL AS user_type,
-                   NULL AS student_or_faculty_num, status AS loan_status, date_borrowed
+                   NULL AS student_or_employee_num, status AS loan_status, date_borrowed
             FROM outside_transaction_tbl
             WHERE book_id = ? AND status = 'Borrowed' AND date_returned IS NULL
             UNION ALL
             SELECT 'circulation' AS loan_source, transaction_id,
                    borrower_rfid, NULL AS user_type,
-                   NULL AS student_or_faculty_num, status AS loan_status, date_borrowed
+                   NULL AS student_or_employee_num, status AS loan_status, date_borrowed
             FROM circulation_tbl
             WHERE book_id = ? AND status IN ('Borrowed', 'Overdue')
               AND date_returned IS NULL
             UNION ALL
             SELECT 'manual' AS loan_source, transaction_id,
                    NULL AS borrower_rfid, user_type,
-                   student_or_faculty_num, status AS loan_status, date_borrowed
+                   student_or_employee_num, status AS loan_status, date_borrowed
             FROM manual_transaction_tbl
             WHERE book_id = ? AND status IN ('Borrowed', 'Overdue')
               AND date_returned IS NULL
@@ -553,11 +905,11 @@ if ($Tagtype === 'Book') {
             SELECT BorrowerRfid.tag_type,
                    Student.student_num,
                    Student.borrow_limit AS student_borrow_limit,
-                   Faculty.faculty_num,
-                   Faculty.borrow_limit AS faculty_borrow_limit
+                   Employee.employee_id,
+                   Employee.borrow_limit AS employee_borrow_limit
             FROM rfid_tbl AS BorrowerRfid
             LEFT JOIN student_tbl AS Student ON Student.rfid_id = BorrowerRfid.rfid_id
-            LEFT JOIN faculty_tbl AS Faculty ON Faculty.rfid_id = BorrowerRfid.rfid_id
+            LEFT JOIN employee_tbl AS Employee ON Employee.rfid_id = BorrowerRfid.rfid_id
             WHERE BorrowerRfid.rfid_id = ?
             LIMIT 1
         ";
@@ -580,29 +932,29 @@ if ($Tagtype === 'Book') {
             }
             $Bornum = $Borrower['student_num'];
             $Borrowlimit = $Borrower['student_borrow_limit'];
-        } elseif ($Borrowertype === 'Faculty') {
-            if ($Borrower['faculty_num'] === null) {
+        } elseif ($Borrowertype === 'Employee') {
+            if ($Borrower['employee_id'] === null) {
                 Denybook($conn, $Rfidid, 'Borrower record not found.', $Bookactivityreference);
             }
-            $Bornum = $Borrower['faculty_num'];
-            $Borrowlimit = $Borrower['faculty_borrow_limit'];
+            $Bornum = $Borrower['employee_id'];
+            $Borrowlimit = $Borrower['employee_borrow_limit'];
         } else {
-            Denybook($conn, $Rfidid, 'Borrower tag is not a student or faculty.', $Bookactivityreference);
+            Denybook($conn, $Rfidid, 'Borrower tag is not a student or employee.', $Bookactivityreference);
         }
     } else {
         $Borrowertype = $Loan['user_type'];
-        $Bornum = $Loan['student_or_faculty_num'];
+        $Bornum = $Loan['student_or_employee_num'];
 
         if ($Borrowertype === 'Student') {
             $Personquery = "SELECT rfid_id, borrow_limit FROM student_tbl WHERE student_num = ? LIMIT 1";
-        } elseif ($Borrowertype === 'Faculty') {
-            $Personquery = "SELECT rfid_id, borrow_limit FROM faculty_tbl WHERE faculty_num = ? LIMIT 1";
+        } elseif ($Borrowertype === 'Employee') {
+            $Personquery = "SELECT rfid_id, borrow_limit FROM employee_tbl WHERE employee_id = ? LIMIT 1";
         } else {
-            Denybook($conn, $Rfidid, 'Borrower tag is not a student or faculty.', $Bookactivityreference);
+            Denybook($conn, $Rfidid, 'Borrower tag is not a student or employee.', $Bookactivityreference);
         }
 
         $Personstmt = $conn->prepare($Personquery);
-        $Personstmt->bind_param("i", $Bornum);
+        $Personstmt->bind_param("s", $Bornum);
         $Personstmt->execute();
         $Personresult = $Personstmt->get_result();
 
@@ -625,11 +977,11 @@ if ($Tagtype === 'Book') {
              WHERE borrower_rfid = ? AND status = 'Borrowed' AND date_returned IS NULL)
             +
             (SELECT COUNT(*) FROM manual_transaction_tbl
-             WHERE user_type = ? AND student_or_faculty_num = ?
+             WHERE user_type = ? AND student_or_employee_num = ?
                AND status = 'Borrowed' AND date_returned IS NULL) AS Total
     ";
     $Loanlimitstmt = $conn->prepare($Loanlimitquery);
-    $Loanlimitstmt->bind_param("ssi", $Borrowerrfid, $Borrowertype, $Bornum);
+    $Loanlimitstmt->bind_param("sss", $Borrowerrfid, $Borrowertype, $Bornum);
     $Loanlimitstmt->execute();
     $Totalloans = (int)$Loanlimitstmt->get_result()->fetch_assoc()['Total'];
     $Loanlimitstmt->close();
