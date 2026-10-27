@@ -13,6 +13,7 @@ $Rfidid = '';
 $ScanTickMs = null;
 const SECURITY_TAG_COOLDOWN_MS = 20000;
 const OFFENDER_WINDOW_HALF_MS = 1500;
+const MAX_OFFENDER_CANDIDATES = 64;
 require_once __DIR__ . '/assets/dbconnection.php';
 
 // Keep database exceptions fail-closed and return a transport-style response
@@ -338,6 +339,56 @@ function Scantickdistance(int $CandidateTick, int $BookTick): int {
     return abs((int)$Delta);
 }
 
+function GetregisteredpersonnamesByRfids(mysqli $conn, array $Rfidids): array {
+    $Rfidids = array_values(array_unique(array_filter($Rfidids, static function ($Rfidid): bool {
+        return is_string($Rfidid) && preg_match('/\\A[a-f0-9]{24}\\z/i', $Rfidid) === 1;
+    })));
+    if (!$Rfidids) return [];
+
+    $Placeholders = implode(', ', array_fill(0, count($Rfidids), '?'));
+    $Query = "
+        SELECT Rfid.rfid_id, Rfid.tag_type,
+               Student.first_name AS student_first_name,
+               Student.middle_initial AS student_middle_initial,
+               Student.last_name AS student_last_name,
+               Student.suffix AS student_suffix,
+               Employee.first_name AS employee_first_name,
+               Employee.middle_initial AS employee_middle_initial,
+               Employee.last_name AS employee_last_name,
+               Employee.suffix AS employee_suffix
+        FROM rfid_tbl AS Rfid
+        LEFT JOIN student_tbl AS Student
+          ON Rfid.tag_type = 'Student' AND Student.rfid_id = Rfid.rfid_id
+         AND Student.status = 'Registered'
+        LEFT JOIN employee_tbl AS Employee
+          ON Rfid.tag_type = 'Employee' AND Employee.rfid_id = Rfid.rfid_id
+         AND Employee.status = 'Registered'
+        WHERE Rfid.rfid_id IN ($Placeholders) AND Rfid.status = 'Active'
+          AND ((Rfid.tag_type = 'Student' AND Student.student_num IS NOT NULL)
+            OR (Rfid.tag_type = 'Employee' AND Employee.employee_id IS NOT NULL))
+    ";
+    $Stmt = $conn->prepare($Query);
+    $Types = str_repeat('s', count($Rfidids));
+    $Bindvalues = [&$Types];
+    foreach ($Rfidids as $Index => &$Rfidid) {
+        $Bindvalues[] = &$Rfidid;
+    }
+    unset($Rfidid);
+    call_user_func_array([$Stmt, 'bind_param'], $Bindvalues);
+    $Stmt->execute();
+
+    $Names = [];
+    $Result = $Stmt->get_result();
+    while ($Person = $Result->fetch_assoc()) {
+        $Name = $Person['tag_type'] === 'Student'
+            ? Formatpersonname($Person, 'student_')
+            : Formatpersonname($Person, 'employee_');
+        if ($Name !== null) $Names[(string)$Person['rfid_id']] = $Name;
+    }
+    $Stmt->close();
+    return $Names;
+}
+
 function Getnearestpersonoffenders(mysqli $conn, string $BookEventId, string $BookRfid, int $BookTick): array {
     $Sessionpattern = substr($BookEventId, 0, 32) . '-%';
     $Tickrange = Buildscantickrange('Candidate.scan_tick_ms', $BookTick);
@@ -452,8 +503,235 @@ function Isinvalidentryenabled(mysqli $conn): bool {
     return (int)$Row['enabled'] === 1;
 }
 
+function Parseoffendercandidatepayload(string $Payload, string $BookEventId): array {
+    if (strlen($Payload) > 8192) {
+        throw new InvalidArgumentException('Offender candidate list is too large.');
+    }
+    if (trim($Payload) === '') return [];
+
+    $Records = explode(';', $Payload);
+    if (count($Records) > MAX_OFFENDER_CANDIDATES) {
+        throw new InvalidArgumentException('Too many offender candidate sightings.');
+    }
+
+    $Observations = [];
+    foreach ($Records as $Record) {
+        $Parts = explode(',', $Record);
+        if (count($Parts) !== 3 || !preg_match('/\\A[a-f0-9]{24}\\z/i', $Parts[0]) ||
+            !ctype_digit($Parts[1]) || (float)$Parts[1] > 4294967295 ||
+            !preg_match('/\\A[a-f0-9]{32}-[a-f0-9]{8}\\z/', $Parts[2]) ||
+            substr($Parts[2], 0, 32) !== substr($BookEventId, 0, 32) ||
+            strtolower($Parts[2]) === $BookEventId) {
+            throw new InvalidArgumentException('An offender candidate sighting is malformed.');
+        }
+        $CandidateRfid = strtoupper($Parts[0]);
+        $CandidateEventId = strtolower($Parts[2]);
+        $CandidateTick = (int)$Parts[1];
+        if (isset($Observations[$CandidateRfid])) {
+            throw new InvalidArgumentException('A candidate RFID must appear only once per capture.');
+        }
+        $Observations[$CandidateRfid] = [
+            'rfid_id' => $CandidateRfid,
+            'scan_tick_ms' => $CandidateTick,
+            'event_id' => $CandidateEventId
+        ];
+    }
+    return array_values($Observations);
+}
+
+function Sendoffendercapturefailure(string $BookEventId, string $Message, int $StatusCode = 503): void {
+    http_response_code($StatusCode);
+    echo json_encode([
+        'type' => 'candidate',
+        'result' => 'Failed',
+        'message' => $Message,
+        'book_event_id' => $BookEventId,
+        'php_db_us' => Processingtimeus()
+    ]);
+}
+
+function Processoffendercandidatecapture(mysqli $conn): void {
+    global $EventTransactionActive;
+
+    $BookEventId = strtolower(trim($_POST['book_event_id'] ?? ''));
+    if (!preg_match('/\\A[a-f0-9]{32}-[a-f0-9]{8}\\z/', $BookEventId)) {
+        Sendoffendercapturefailure($BookEventId, 'A valid unborrowed book event ID is required.', 400);
+        return;
+    }
+
+    try {
+        $Observations = Parseoffendercandidatepayload((string)($_POST['candidates'] ?? ''), $BookEventId);
+    } catch (InvalidArgumentException $Exception) {
+        Sendoffendercapturefailure($BookEventId, $Exception->getMessage(), 400);
+        return;
+    }
+
+    try {
+        if (!$conn->begin_transaction()) {
+            throw new RuntimeException('Could not start offender-capture transaction.');
+        }
+        $EventTransactionActive = true;
+
+        $Eventstmt = $conn->prepare("SELECT rfid_id, scan_tick_ms, response_json
+            FROM rfid_event_deduplication_tbl WHERE event_id = ? FOR UPDATE");
+        $Eventstmt->bind_param('s', $BookEventId);
+        $Eventstmt->execute();
+        $Bookevent = $Eventstmt->get_result()->fetch_assoc();
+        $Eventstmt->close();
+        $Originalpayload = is_array($Bookevent) ? json_decode((string)$Bookevent['response_json'], true) : null;
+
+        $Securitynum = null;
+        $Activityreference = null;
+        if (!is_array($Originalpayload) || $Bookevent['scan_tick_ms'] === null ||
+            !Isunborrowedbookalert($Originalpayload, (string)$Bookevent['rfid_id'], $Securitynum, $Activityreference)) {
+            $conn->rollback();
+            $EventTransactionActive = false;
+            Sendoffendercapturefailure($BookEventId, 'The target event is not a stored unborrowed Unauthorized Exit.', 409);
+            return;
+        }
+
+        $Booktick = (int)$Bookevent['scan_tick_ms'];
+        $Bookrfid = (string)$Bookevent['rfid_id'];
+        foreach ($Observations as $Observation) {
+            if ($Observation['rfid_id'] === strtoupper($Bookrfid) ||
+                Scantickdistance($Observation['scan_tick_ms'], $Booktick) > OFFENDER_WINDOW_HALF_MS) {
+                throw new InvalidArgumentException('A candidate is outside the target book scan window.');
+            }
+        }
+        $Securitystmt = $conn->prepare("SELECT security_num FROM security_tbl
+            WHERE security_num = ? AND rfid_id = ? AND activity_reference = ?
+              AND description = 'Unauthorized Exit' FOR UPDATE");
+        $Securitystmt->bind_param('iss', $Securitynum, $Bookrfid, $Activityreference);
+        $Securitystmt->execute();
+        $Securityrow = $Securitystmt->get_result()->fetch_assoc();
+        $Securitystmt->close();
+        if (!$Securityrow) {
+            throw new RuntimeException('The unborrowed security alert could not be found.');
+        }
+
+        // Only registered, active student/employee tags become durable candidate
+        // events. These rows have a candidate response and cannot enter the
+        // normal attendance or security-alert processing path.
+        $Registerednames = GetregisteredpersonnamesByRfids(
+            $conn,
+            array_column($Observations, 'rfid_id')
+        );
+        $Validobservations = array_values(array_filter(
+            $Observations,
+            static fn(array $Observation): bool => isset($Registerednames[$Observation['rfid_id']])
+        ));
+
+        if ($Validobservations) {
+            $Values = [];
+            $Params = [];
+            foreach ($Validobservations as $Observation) {
+                $CandidateEventId = $Observation['event_id'];
+                $CandidateRfid = $Observation['rfid_id'];
+                $CandidateTick = $Observation['scan_tick_ms'];
+                $CandidateResponse = json_encode([
+                    'type' => 'candidate',
+                    'result' => 'Captured',
+                    'event_id' => $CandidateEventId
+                ]);
+                if ($CandidateResponse === false) {
+                    throw new RuntimeException('Could not encode a candidate event result.');
+                }
+                $Values[] = '(?, ?, ?, ?, NOW())';
+                array_push($Params, $CandidateEventId, $CandidateRfid, $CandidateTick, $CandidateResponse);
+            }
+
+            $Insertstmt = $conn->prepare("INSERT IGNORE INTO rfid_event_deduplication_tbl
+                (event_id, rfid_id, scan_tick_ms, response_json, completed_at) VALUES " . implode(', ', $Values));
+            $Types = str_repeat('ssis', count($Validobservations));
+            $Bindvalues = [&$Types];
+            foreach ($Params as $Index => &$Param) {
+                $Bindvalues[] = &$Param;
+            }
+            unset($Param);
+            call_user_func_array([$Insertstmt, 'bind_param'], $Bindvalues);
+            $Insertstmt->execute();
+            $Insertstmt->close();
+
+            // A retry is accepted only if each event ID already maps to the
+            // exact same RFID, scan tick, and candidate-only response.
+            $Eventids = array_column($Validobservations, 'event_id');
+            $Eventplaceholders = implode(', ', array_fill(0, count($Eventids), '?'));
+            $Existingstmt = $conn->prepare("SELECT event_id, rfid_id, scan_tick_ms, response_json
+                FROM rfid_event_deduplication_tbl WHERE event_id IN ($Eventplaceholders) FOR UPDATE");
+            $Eventtypes = str_repeat('s', count($Eventids));
+            $Eventbindvalues = [&$Eventtypes];
+            foreach ($Eventids as $Index => &$Eventid) {
+                $Eventbindvalues[] = &$Eventid;
+            }
+            unset($Eventid);
+            call_user_func_array([$Existingstmt, 'bind_param'], $Eventbindvalues);
+            $Existingstmt->execute();
+            $Existingresult = $Existingstmt->get_result();
+            $Storedbyid = [];
+            while ($Stored = $Existingresult->fetch_assoc()) {
+                $Storedbyid[(string)$Stored['event_id']] = $Stored;
+            }
+            $Existingstmt->close();
+
+            foreach ($Validobservations as $Observation) {
+                $Stored = $Storedbyid[$Observation['event_id']] ?? null;
+                $Storedresponse = is_array($Stored) ? json_decode((string)$Stored['response_json'], true) : null;
+                if (!is_array($Stored) || (string)$Stored['rfid_id'] !== $Observation['rfid_id'] ||
+                    $Stored['scan_tick_ms'] === null || (int)$Stored['scan_tick_ms'] !== $Observation['scan_tick_ms'] ||
+                    !is_array($Storedresponse) || ($Storedresponse['type'] ?? '') !== 'candidate' ||
+                    ($Storedresponse['result'] ?? '') !== 'Captured' ||
+                    ($Storedresponse['event_id'] ?? '') !== $Observation['event_id']) {
+                    throw new RuntimeException('A candidate event ID conflicts with an existing event.');
+                }
+            }
+        }
+
+        $Names = Getnearestpersonoffenders($conn, $BookEventId, $Bookrfid, $Booktick);
+        $Possibleoffender = $Names ? implode(', ', $Names) : null;
+        $Updatestmt = $conn->prepare("UPDATE security_tbl SET possible_offender = ?
+            WHERE security_num = ? AND rfid_id = ? AND activity_reference = ?
+              AND description = 'Unauthorized Exit'");
+        $Updatestmt->bind_param('siss', $Possibleoffender, $Securitynum, $Bookrfid, $Activityreference);
+        $Updatestmt->execute();
+        $Updatestmt->close();
+
+        if (!$conn->commit()) {
+            throw new RuntimeException('Could not save offender attribution.');
+        }
+        $EventTransactionActive = false;
+        echo json_encode([
+            'type' => 'candidate',
+            'result' => $Names ? 'Updated' : 'NoCandidates',
+            'book_event_id' => $BookEventId,
+            'candidate_count' => count($Validobservations),
+            'php_db_us' => Processingtimeus()
+        ]);
+    } catch (Throwable $Exception) {
+        Rollbackeventtransaction();
+        Sendoffendercapturefailure($BookEventId, 'Offender capture could not be processed.');
+    }
+}
+
+function Isunborrowedbookalert(array $Payload, string $BookRfid, ?int &$Securitynum, ?string &$Activityreference): bool {
+    $Activityreference = (string)($Payload['activity_reference'] ?? '');
+    if (($Payload['type'] ?? '') !== 'book' || ($Payload['result'] ?? '') !== 'Unauthorized' ||
+        ($Payload['security_alert_stored'] ?? false) !== true ||
+        !preg_match('/\\Aunborrowed:([0-9]+)\\z/', $Activityreference, $Matches) ||
+        !isset($Payload['security_num']) || (int)$Payload['security_num'] !== (int)$Matches[1]) {
+        return false;
+    }
+    $Securitynum = (int)$Matches[1];
+    return $BookRfid !== '';
+}
+
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     Sendcommunicationfailure('Only POST is allowed.', 405);
+    exit;
+}
+
+if (($_POST['request_type'] ?? '') === 'offender_candidates') {
+    Processoffendercandidatecapture($conn);
+    $conn->close();
     exit;
 }
 
