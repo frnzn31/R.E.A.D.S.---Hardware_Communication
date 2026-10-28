@@ -12,7 +12,7 @@ $EventTransactionActive = false;
 $Rfidid = '';
 $ScanTickMs = null;
 const SECURITY_TAG_COOLDOWN_MS = 20000;
-const OFFENDER_WINDOW_HALF_MS = 1500;
+const OFFENDER_WINDOW_HALF_MS = 2000;
 const MAX_OFFENDER_CANDIDATES = 64;
 require_once __DIR__ . '/assets/dbconnection.php';
 
