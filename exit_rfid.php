@@ -89,7 +89,7 @@ function Findsecurityalertcooldownremaining(mysqli $conn, string $Rfidid): int {
                    )
                ) AS cooldown_remaining_ms
         FROM rfid_event_deduplication_tbl
-        WHERE rfid_id = ?
+        WHERE rfid_id IN (?, ?)
           AND completed_at IS NOT NULL
           AND completed_at >= NOW() - INTERVAL 20 SECOND
           AND completed_at <= NOW()
@@ -99,7 +99,8 @@ function Findsecurityalertcooldownremaining(mysqli $conn, string $Rfidid): int {
         FOR UPDATE
     ";
     $Cooldownstmt = $conn->prepare($Cooldownquery);
-    $Cooldownstmt->bind_param('s', $Rfidid);
+    $RfididLower = strtolower($Rfidid);
+    $Cooldownstmt->bind_param('ss', $Rfidid, $RfididLower);
     $Cooldownstmt->execute();
     $Cooldownrow = $Cooldownstmt->get_result()->fetch_assoc();
     $Cooldownstmt->close();
@@ -383,7 +384,9 @@ function GetregisteredpersonnamesByRfids(mysqli $conn, array $Rfidids): array {
         $Name = $Person['tag_type'] === 'Student'
             ? Formatpersonname($Person, 'student_')
             : Formatpersonname($Person, 'employee_');
-        if ($Name !== null) $Names[(string)$Person['rfid_id']] = $Name;
+        if ($Name !== null) {
+            $Names[strtoupper(trim((string)$Person['rfid_id']))] = $Name;
+        }
     }
     $Stmt->close();
     return $Names;
@@ -427,7 +430,11 @@ function Getnearestpersonoffenders(mysqli $conn, string $BookEventId, string $Bo
             : Formatpersonname($Candidate, 'employee_');
         if ($Name === null) continue;
 
-        $CandidateRfid = (string)$Candidate['rfid_id'];
+        // The event ledger stores ASCII RFID values case-sensitively, while
+        // rfid_tbl comparisons are case-insensitive. Normalize before grouping
+        // so ordinary lowercase scans and uppercase candidate captures count
+        // as one physical tag.
+        $CandidateRfid = strtoupper(trim((string)$Candidate['rfid_id']));
         $Distance = Scantickdistance((int)$Candidate['scan_tick_ms'], $BookTick);
         if (!isset($ClosestByRfid[$CandidateRfid]) || $Distance < $ClosestByRfid[$CandidateRfid]['distance']) {
             $ClosestByRfid[$CandidateRfid] = ['distance' => $Distance, 'name' => $Name];
@@ -480,9 +487,9 @@ function Updatenearbyunborrowedoffenders(mysqli $conn, string $EventId, int $Sca
             $Book['rfid_id'],
             $Book['scan_tick_ms']
         );
-        if (!$Names) continue;
-
-        $Possibleoffender = implode(', ', $Names);
+        // Always replace the saved value. This also clears stale names when no
+        // registered person remains in the capture window.
+        $Possibleoffender = $Names ? implode(', ', $Names) : null;
         $Update = $conn->prepare("UPDATE security_tbl
             SET possible_offender = ?
             WHERE security_num = ? AND rfid_id = ? AND activity_reference = ?
@@ -724,6 +731,96 @@ function Isunborrowedbookalert(array $Payload, string $BookRfid, ?int &$Security
     return $BookRfid !== '';
 }
 
+// Recompute stored unborrowed alerts from the existing same-session scan
+// ledger after an attribution fix. This is intentionally available only from
+// the command line; ordinary web requests cannot trigger a bulk rewrite.
+function Repairunborrowedoffenders(mysqli $conn): array {
+    $Result = $conn->query("SELECT event_id, rfid_id, scan_tick_ms, response_json
+        FROM rfid_event_deduplication_tbl
+        WHERE response_json IS NOT NULL");
+    if (!$Result) {
+        throw new RuntimeException('Could not read event rows for offender repair.');
+    }
+
+    $Bookevents = [];
+    $Skippedwithouttick = 0;
+    while ($Row = $Result->fetch_assoc()) {
+        $Payload = json_decode((string)$Row['response_json'], true);
+        $Securitynum = null;
+        $Activityreference = null;
+        if (!is_array($Payload) || !Isunborrowedbookalert(
+            $Payload,
+            (string)$Row['rfid_id'],
+            $Securitynum,
+            $Activityreference
+        )) {
+            continue;
+        }
+        if ($Row['scan_tick_ms'] === null) {
+            ++$Skippedwithouttick;
+            continue;
+        }
+        $Bookevents[] = [
+            'event_id' => (string)$Row['event_id'],
+            'rfid_id' => (string)$Row['rfid_id'],
+            'scan_tick_ms' => (int)$Row['scan_tick_ms'],
+            'security_num' => $Securitynum,
+            'activity_reference' => $Activityreference
+        ];
+    }
+    $Result->free();
+
+    $Update = $conn->prepare("UPDATE security_tbl
+        SET possible_offender = ?
+        WHERE security_num = ? AND rfid_id = ? AND activity_reference = ?
+          AND description = 'Unauthorized Exit'");
+    $Recomputed = 0;
+    foreach ($Bookevents as $Book) {
+        $Names = Getnearestpersonoffenders(
+            $conn,
+            $Book['event_id'],
+            $Book['rfid_id'],
+            $Book['scan_tick_ms']
+        );
+        $Possibleoffender = $Names ? implode(', ', $Names) : null;
+        $Securitynum = (int)$Book['security_num'];
+        $Bookrfid = (string)$Book['rfid_id'];
+        $Activityreference = (string)$Book['activity_reference'];
+        $Update->bind_param(
+            'siss',
+            $Possibleoffender,
+            $Securitynum,
+            $Bookrfid,
+            $Activityreference
+        );
+        if (!$Update->execute()) {
+            $Update->close();
+            throw new RuntimeException('Could not update an unborrowed offender value.');
+        }
+        ++$Recomputed;
+    }
+    $Update->close();
+    return [
+        'recomputed' => $Recomputed,
+        'skipped_without_tick' => $Skippedwithouttick
+    ];
+}
+
+if (PHP_SAPI === 'cli' && in_array('--repair-unborrowed-offenders', $argv ?? [], true)) {
+    try {
+        $Repairresult = Repairunborrowedoffenders($conn);
+        echo "Recomputed {$Repairresult['recomputed']} unborrowed alert(s); " .
+             "skipped {$Repairresult['skipped_without_tick']} alert(s) without scan ticks." . PHP_EOL;
+        $conn->close();
+        exit(0);
+    } catch (Throwable $Exception) {
+        error_log('[exit_rfid.php repair] ' . $Exception->getMessage());
+        fwrite(STDERR, "Repair failed; earlier offender-field updates may already have completed. Re-running is safe." . PHP_EOL);
+        $conn->close();
+        exit(1);
+    }
+}
+
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     Sendcommunicationfailure('Only POST is allowed.', 405);
     exit;
@@ -735,7 +832,7 @@ if (($_POST['request_type'] ?? '') === 'offender_candidates') {
     exit;
 }
 
-$Rfidid = trim($_POST['rfid_id'] ?? '');
+$Rfidid = strtoupper(trim($_POST['rfid_id'] ?? ''));
 $SubmittedEventId = strtolower(trim($_POST['event_id'] ?? ''));
 $Rawscantick = $_POST['scan_tick_ms'] ?? null;
 
@@ -784,7 +881,7 @@ try {
         $Existingrow = $Existingstmt->get_result()->fetch_assoc();
         $Existingstmt->close();
 
-        if (!$Existingrow || $Existingrow['rfid_id'] !== $Rfidid || $Existingrow['response_json'] === null ||
+        if (!$Existingrow || strcasecmp((string)$Existingrow['rfid_id'], $Rfidid) !== 0 || $Existingrow['response_json'] === null ||
             ($ScanTickMs !== null && $Existingrow['scan_tick_ms'] !== null &&
              (int)$Existingrow['scan_tick_ms'] !== $ScanTickMs)) {
             Sendcommunicationfailure('Event deduplication state is unavailable; event was not reprocessed.');
