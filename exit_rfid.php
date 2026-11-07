@@ -174,7 +174,7 @@ function Sendcommunicationfailure(string $Message, int $StatusCode = 503): void 
 
 function Formatpersonname(array $Person, string $Prefix = ''): ?string {
     $Parts = [];
-    foreach (['first_name', 'middle_initial', 'last_name', 'suffix'] as $Field) {
+    foreach (['first_name', 'last_name'] as $Field) {
         $Value = trim((string)($Person[$Prefix . $Field] ?? ''));
         if ($Value !== '' && strcasecmp($Value, 'N/A') !== 0) {
             $Parts[] = $Value;
@@ -201,13 +201,9 @@ function GetpersonnameByRfid(mysqli $conn, string $Rfidid): ?string {
     $Query = "
         SELECT Rfid.tag_type,
                Student.first_name AS student_first_name,
-               Student.middle_initial AS student_middle_initial,
                Student.last_name AS student_last_name,
-               Student.suffix AS student_suffix,
                Employee.first_name AS employee_first_name,
-               Employee.middle_initial AS employee_middle_initial,
-               Employee.last_name AS employee_last_name,
-               Employee.suffix AS employee_suffix
+               Employee.last_name AS employee_last_name
         FROM rfid_tbl AS Rfid
         LEFT JOIN student_tbl AS Student
           ON Rfid.tag_type = 'Student' AND Student.rfid_id = Rfid.rfid_id
@@ -262,13 +258,9 @@ function GetpossibleoffenderByActivityreference(mysqli $conn, ?string $Activityr
         $Query = "
             SELECT Rfid.tag_type,
                    Student.first_name AS student_first_name,
-                   Student.middle_initial AS student_middle_initial,
                    Student.last_name AS student_last_name,
-                   Student.suffix AS student_suffix,
                    Employee.first_name AS employee_first_name,
-                   Employee.middle_initial AS employee_middle_initial,
-                   Employee.last_name AS employee_last_name,
-                   Employee.suffix AS employee_suffix
+                   Employee.last_name AS employee_last_name
             FROM circulation_tbl AS Loan
             JOIN rfid_tbl AS Rfid ON Rfid.rfid_id = Loan.borrower_rfid
             LEFT JOIN student_tbl AS Student
@@ -283,13 +275,9 @@ function GetpossibleoffenderByActivityreference(mysqli $conn, ?string $Activityr
         $Query = "
             SELECT Loan.user_type AS tag_type,
                    Student.first_name AS student_first_name,
-                   Student.middle_initial AS student_middle_initial,
                    Student.last_name AS student_last_name,
-                   Student.suffix AS student_suffix,
                    Employee.first_name AS employee_first_name,
-                   Employee.middle_initial AS employee_middle_initial,
-                   Employee.last_name AS employee_last_name,
-                   Employee.suffix AS employee_suffix
+                   Employee.last_name AS employee_last_name
             FROM manual_transaction_tbl AS Loan
             LEFT JOIN student_tbl AS Student
               ON Loan.user_type = 'Student'
@@ -350,13 +338,9 @@ function GetregisteredpersonnamesByRfids(mysqli $conn, array $Rfidids): array {
     $Query = "
         SELECT Rfid.rfid_id, Rfid.tag_type,
                Student.first_name AS student_first_name,
-               Student.middle_initial AS student_middle_initial,
                Student.last_name AS student_last_name,
-               Student.suffix AS student_suffix,
                Employee.first_name AS employee_first_name,
-               Employee.middle_initial AS employee_middle_initial,
-               Employee.last_name AS employee_last_name,
-               Employee.suffix AS employee_suffix
+               Employee.last_name AS employee_last_name
         FROM rfid_tbl AS Rfid
         LEFT JOIN student_tbl AS Student
           ON Rfid.tag_type = 'Student' AND Student.rfid_id = Rfid.rfid_id
@@ -398,13 +382,9 @@ function Getnearestpersonoffenders(mysqli $conn, string $BookEventId, string $Bo
     $Query = "
         SELECT Candidate.rfid_id, Candidate.scan_tick_ms, Rfid.tag_type,
                Student.first_name AS student_first_name,
-               Student.middle_initial AS student_middle_initial,
                Student.last_name AS student_last_name,
-               Student.suffix AS student_suffix,
                Employee.first_name AS employee_first_name,
-               Employee.middle_initial AS employee_middle_initial,
-               Employee.last_name AS employee_last_name,
-               Employee.suffix AS employee_suffix
+               Employee.last_name AS employee_last_name
         FROM rfid_event_deduplication_tbl AS Candidate
         JOIN rfid_tbl AS Rfid ON Rfid.rfid_id = Candidate.rfid_id
         LEFT JOIN student_tbl AS Student
@@ -953,6 +933,20 @@ if (strtolower($Tagrow['status']) !== 'active') {
 
 $Tagtype = Normalizetagtype((string)$Tagrow['tag_type']);
 
+// An active RFID row alone is not enough to identify or process a person.
+// Require a linked, registered student/employee record before attendance
+// checks can update time_out or log a person as an invalid entry.
+if (in_array($Tagtype, ['Student', 'Employee'], true) &&
+    GetpersonnameByRfid($conn, $Rfidid) === null) {
+    Sendresponse([
+        'type' => 'unknown',
+        'result' => 'Failed',
+        'message' => 'RFID tag is not linked to a registered user.'
+    ]);
+    $conn->close();
+    exit;
+}
+
 // Inserts an alert and then fills in the security-number fallback when no
 // matching active loan transaction exists. The second update is needed
 // because security_num is generated by the insert itself.
@@ -1158,37 +1152,10 @@ if ($Tagtype === 'Book') {
 
     // The initial RFID lookup already joined the book row.
     if ($Tagrow['book_id'] === null) {
-        if (!Isinvalidentryenabled($conn)) {
-            Sendresponse([
-                'type' => 'attendance',
-                'result' => 'Suppressed',
-                'message' => 'Invalid Entry monitoring is turned off.'
-            ]);
-            $conn->close();
-            exit;
-        }
-
-        $CooldownRemainingMs = 0;
-        $Activityreference = null;
-        $Securitynum = 0;
-        if (!Logsecurityalert($conn, $Rfidid, 'Invalid Entry', $Activityreference, 'attendance', null, $CooldownRemainingMs, $Securitynum)) {
-            if ($CooldownRemainingMs > 0) {
-                Sendsecuritycooldownresponse('attendance', $CooldownRemainingMs);
-                $conn->close();
-                exit;
-            }
-            Sendcommunicationfailure('Could not record the invalid-entry alert.');
-            $conn->close();
-            exit;
-        }
         Sendresponse([
-            'type' => 'attendance',
-            'result' => 'Invalid',
-            'message' => 'Book record not found. Invalid Entry.',
-            'security_alert_stored' => true,
-            'security_num' => $Securitynum,
-            'activity_reference' => $Activityreference,
-            'cooldown_remaining_ms' => SECURITY_TAG_COOLDOWN_MS
+            'type' => 'unknown',
+            'result' => 'Failed',
+            'message' => 'RFID tag is not linked to a registered book.'
         ]);
         $conn->close();
         exit;
