@@ -1,4 +1,5 @@
 <?php
+header('X-Robots-Tag: noindex');
 $Allowedorigins = [
     'https://cvsugeneraltriaslibrary.com',
     'https://www.cvsugeneraltriaslibrary.com'
